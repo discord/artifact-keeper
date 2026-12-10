@@ -9247,8 +9247,8 @@ impl ProxyService {
 
     /// Fire-and-forget lazy backfill of the persisted proxy-cache catalog from a
     /// cache-hit's sidecar (#2218/#2270 back-compat). Spawned so it never blocks
-    /// the serve; upserts `ON CONFLICT DO NOTHING` (existing authoritative rows
-    /// only get their `last_accessed_at` bumped). Any failure is logged at
+    /// the serve; inserts `ON CONFLICT DO NOTHING` (existing authoritative rows
+    /// only get a stale `last_accessed_at` bumped). Any failure is logged at
     /// `debug` and swallowed — a warm-hit backfill is strictly best-effort.
     ///
     /// Takes the [`CacheMetadata`] the caller already loaded to determine the

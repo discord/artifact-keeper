@@ -23,6 +23,16 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
 
+/// How stale `last_accessed_at` must be before a serve or a hit-path backfill
+/// writes it again.
+///
+/// Its readers are the proxy-cache lifecycle policy (windows of days) and the
+/// size-cap eviction order (`proxy_cache_cap`), and neither needs a finer
+/// grain. Writing it on every serve put one row lock and one new row version
+/// per serve on the most popular objects' rows, which serialized concurrent
+/// serves of the same object.
+pub const LAST_ACCESSED_TOUCH_INTERVAL_SECS: f64 = 300.0;
+
 /// One catalog row's browsable fields (visibility seam for #2270 / PF-002).
 #[derive(Debug, Clone)]
 pub struct ProxyCacheEntry {
@@ -306,12 +316,21 @@ pub(crate) use not_placeholder_sql;
 /// Lazy backfill for a pre-existing, un-cataloged cached object discovered on a
 /// cache HIT.
 ///
-/// Inserts the row when absent. When a row already exists the conflict arm
-/// **repairs it if it is still a placeholder** (#3305) and otherwise leaves the
-/// authoritative body fields untouched, always bumping `last_accessed_at`
-/// (which doubles as the PF-002 lifecycle seam). Fire-and-forget from the serve
-/// path — never blocks the response, and safely skippable (the bounded limiter
-/// added in #3289 drops these under saturation; the next hit retries).
+/// Inserts the row when absent. When a row already exists it **repairs it if it
+/// is still a placeholder** (#3305) and otherwise leaves the authoritative body
+/// fields untouched, bumping `last_accessed_at` (which doubles as the PF-002
+/// lifecycle seam) once it is older than [`LAST_ACCESSED_TOUCH_INTERVAL_SECS`].
+/// Fire-and-forget from the serve path — never blocks the response, and safely
+/// skippable (the bounded limiter added in #3289 drops these under saturation;
+/// the next hit retries).
+///
+/// This runs on every streaming cache hit, so an authoritative row with a
+/// fresh `last_accessed_at` (nearly every hit) must cost no lock and no write.
+/// The repair is therefore a plain UPDATE guarded by the placeholder and
+/// staleness predicates, not an `ON CONFLICT ... DO UPDATE`, which locks the
+/// row and writes a new version even when every assignment keeps the old
+/// value. [`backfill_from_sidecar_returning`] keeps the upsert: the re-catalog
+/// sweep needs the row it left in place, and it is not on the serve path.
 ///
 /// # Why the conflict arm has to repair (#3305)
 ///
@@ -342,19 +361,57 @@ pub async fn backfill_from_sidecar(
     content_type: Option<&str>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    backfill_from_sidecar_returning(
-        db,
-        repository_id,
-        path,
-        storage_key,
-        metadata_key,
-        size_bytes,
-        checksum_sha256,
-        content_type,
-        quarantine_until,
+    // Runtime-checked (not `sqlx::query!`) so the offline `.sqlx` cache is
+    // untouched. The UPDATE runs on the statement's snapshot, so it never
+    // sees a row the INSERT just wrote: an absent row is inserted whole, and
+    // a present one is repaired (placeholder) or touched (stale) at most.
+    // The CASE guards are the same as in [`backfill_from_sidecar_returning`]
+    // (#3305, #3912), so an authoritative row's body fields and a manual
+    // quarantine release are never overwritten.
+    sqlx::query(
+        r#"
+        WITH inserted AS (
+            INSERT INTO proxy_cache_artifacts
+                (repository_id, path, storage_key, metadata_key, size_bytes,
+                 checksum_sha256, content_type, cached_at, last_accessed_at,
+                 quarantine_until)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now(), $8)
+            ON CONFLICT (repository_id, path) DO NOTHING
+        )
+        UPDATE proxy_cache_artifacts SET
+            storage_key = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $3 ELSE storage_key END,
+            metadata_key = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $4 ELSE metadata_key END,
+            size_bytes = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $5 ELSE size_bytes END,
+            content_type = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $7 ELSE content_type END,
+            quarantine_until = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $8 ELSE quarantine_until END,
+            checksum_sha256 = CASE WHEN size_bytes = 0 AND checksum_sha256 IS NULL
+                THEN $6 ELSE checksum_sha256 END,
+            last_accessed_at = now()
+         WHERE repository_id = $1
+           AND path = $2
+           AND ((size_bytes = 0 AND checksum_sha256 IS NULL)
+                OR last_accessed_at IS NULL
+                OR last_accessed_at < now() - make_interval(secs => $9))
+        "#,
     )
+    .bind(repository_id)
+    .bind(path)
+    .bind(storage_key)
+    .bind(metadata_key)
+    .bind(size_bytes)
+    .bind(checksum_sha256)
+    .bind(content_type)
+    .bind(quarantine_until)
+    .bind(LAST_ACCESSED_TOUCH_INTERVAL_SECS)
+    .execute(db)
     .await
-    .map(|_| ())
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
 }
 
 /// The row [`backfill_from_sidecar_returning`] left in place.
@@ -886,10 +943,16 @@ pub async fn find_cached_entry(
 /// `metadata_key` are the derived proxy-cache keys for the placeholder; both are
 /// overwritten by the tee's authoritative upsert (and are only used when this
 /// call actually inserts the row). A cache HIT (row already present) leaves the
-/// authoritative body fields untouched and only bumps `last_accessed_at`, then
-/// records — so exactly one `proxy_download_statistics` row is written per
-/// serve, with no double count and the proxy sibling kept fully separate from
-/// the hot `download_statistics` table.
+/// authoritative body fields untouched, bumps `last_accessed_at` only once it is
+/// older than [`LAST_ACCESSED_TOUCH_INTERVAL_SECS`], then records — so exactly
+/// one `proxy_download_statistics` row is written per serve, with no double
+/// count and the proxy sibling kept fully separate from the hot
+/// `download_statistics` table.
+///
+/// A hit takes no lock on the catalog row. Every concurrent serve of one
+/// popular object targets the same row, so the `ON CONFLICT DO UPDATE` this
+/// replaced locked it and wrote a new row version on every serve, queueing
+/// the serves behind each other and holding a pool connection for each wait.
 ///
 /// The row also carries the serve's `(repository_id, path)` (#4539). That, not
 /// `proxy_cache_id`, is the history key: evicting or purging the catalog row
@@ -918,33 +981,62 @@ pub async fn record_proxy_download(
     // the fill attributes the serve when it commits
     // ([`attribute_fill_downloads`]). Runtime-checked so the offline `.sqlx`
     // cache carries no entry for it.
-    let res = sqlx::query(
-        r#"
-        WITH ensured AS (
+    //
+    // `touched` is a conditional UPDATE, not an `ON CONFLICT ... DO UPDATE
+    // ... WHERE`: the conflict arm locks the row before it evaluates the
+    // WHERE, while a plain UPDATE whose predicate is false locks nothing.
+    // Data-modifying CTEs run whether or not they are referenced.
+    let query = r#"
+        WITH existing AS (
+            SELECT id, checksum_sha256
+              FROM proxy_cache_artifacts
+             WHERE repository_id = $1 AND path = $2
+        ),
+        inserted AS (
             INSERT INTO proxy_cache_artifacts
                 (repository_id, path, storage_key, metadata_key, size_bytes,
                  cached_at, last_accessed_at)
-            VALUES ($1, $2, $3, $4, 0, now(), now())
-            ON CONFLICT (repository_id, path) DO UPDATE SET
-                last_accessed_at = now()
+            SELECT $1, $2, $3, $4, 0, now(), now()
+             WHERE NOT EXISTS (SELECT 1 FROM existing)
+            ON CONFLICT (repository_id, path) DO NOTHING
             RETURNING id, checksum_sha256
+        ),
+        touched AS (
+            UPDATE proxy_cache_artifacts p
+               SET last_accessed_at = now()
+              FROM existing e
+             WHERE p.id = e.id
+               AND (p.last_accessed_at IS NULL
+                    OR p.last_accessed_at < now() - make_interval(secs => $8))
         )
         INSERT INTO proxy_download_statistics
             (proxy_cache_id, repository_id, path, user_id, ip_address, user_agent,
              checksum_sha256)
-        SELECT id, $1, $2, $5, $6, $7, checksum_sha256 FROM ensured
-        "#,
-    )
-    .bind(repository_id)
-    .bind(path)
-    .bind(storage_key)
-    .bind(metadata_key)
-    .bind(user_id)
-    .bind(ip_address)
-    .bind(user_agent)
-    .execute(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+        SELECT id, $1, $2, $5, $6, $7, checksum_sha256
+          FROM (SELECT id, checksum_sha256 FROM existing
+                UNION ALL
+                SELECT id, checksum_sha256 FROM inserted) AS row
+        "#;
+    let run = || {
+        sqlx::query(query)
+            .bind(repository_id)
+            .bind(path)
+            .bind(storage_key)
+            .bind(metadata_key)
+            .bind(user_id)
+            .bind(ip_address)
+            .bind(user_agent)
+            .bind(LAST_ACCESSED_TOUCH_INTERVAL_SECS)
+            .execute(db)
+    };
+    let mut res = run().await.map_err(|e| AppError::Database(e.to_string()))?;
+    // Zero rows means another transaction inserted the row after this
+    // statement's snapshot: `existing` could not see it and `inserted` hit
+    // the conflict. That insert has committed by now (ON CONFLICT waits for
+    // it), so one retry sees the row and the serve is still counted.
+    if res.rows_affected() == 0 {
+        res = run().await.map_err(|e| AppError::Database(e.to_string()))?;
+    }
     Ok(res.rows_affected())
 }
 
@@ -1811,6 +1903,174 @@ mod tests {
             rows[0].storage_key, key,
             "authoritative storage key preserved"
         );
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// The catalog row's `xmin` (changes whenever a new row version is
+    /// written) and its `last_accessed_at`.
+    async fn row_version(
+        pool: &PgPool,
+        repo: Uuid,
+        path: &str,
+    ) -> (String, Option<chrono::DateTime<chrono::Utc>>) {
+        sqlx::query_as(
+            "SELECT xmin::text, last_accessed_at FROM proxy_cache_artifacts \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(path)
+        .fetch_one(pool)
+        .await
+        .expect("catalog row")
+    }
+
+    /// Every concurrent serve of a popular object hits the same catalog row.
+    /// When a hit's recorder and backfill wrote that row on every serve, the
+    /// serves queued on its row lock, each holding a pool connection, until
+    /// the pool ran out. A hit on an authoritative row whose `last_accessed_at`
+    /// is fresh must therefore neither wait on a writer that holds the row nor
+    /// write a new row version. Nothing else catches a regression here: the
+    /// counts and the row contents come out the same either way.
+    #[tokio::test]
+    async fn test_hit_on_a_fresh_row_neither_waits_on_nor_rewrites_it() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "simple/hot/hot-1.0.whl";
+        let key = format!("proxy-cache/{}/{path}/__content__", repo.simple());
+        let meta = format!("proxy-cache/{}/{path}/__cache_meta__.json", repo.simple());
+        upsert(
+            &pool,
+            repo,
+            path,
+            &key,
+            &meta,
+            4096,
+            Some("c"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = row_version(&pool, repo, path).await;
+
+        // The lock a concurrent non-key UPDATE of the row holds (a tee
+        // refresh, a stale touch). The foreign-key check of the statistics
+        // insert takes FOR KEY SHARE, which does not conflict with it.
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT 1 FROM proxy_cache_artifacts \
+             WHERE repository_id = $1 AND path = $2 FOR NO KEY UPDATE",
+        )
+        .bind(repo)
+        .bind(path)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+
+        let limit = std::time::Duration::from_secs(5);
+        let recorded = tokio::time::timeout(
+            limit,
+            record_proxy_download(&pool, repo, path, &key, &meta, None, None, None),
+        )
+        .await
+        .expect("the serve record must not wait on the row lock")
+        .unwrap();
+        assert_eq!(recorded, 1);
+        tokio::time::timeout(
+            limit,
+            backfill_from_sidecar(&pool, repo, path, &key, &meta, 999, Some("x"), None, None),
+        )
+        .await
+        .expect("the hit backfill must not wait on the row lock")
+        .unwrap();
+        writer.rollback().await.unwrap();
+
+        assert_eq!(
+            row_version(&pool, repo, path).await,
+            before,
+            "a hit on a fresh row writes no new row version"
+        );
+        let served: Option<String> = sqlx::query_scalar(
+            "SELECT checksum_sha256 FROM proxy_download_statistics \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            served.as_deref(),
+            Some("c"),
+            "serve linked to the row's digest"
+        );
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// The lifecycle policy and the size-cap eviction order read
+    /// `last_accessed_at`, so a serve and a hit backfill must still move it
+    /// once it is older than `LAST_ACCESSED_TOUCH_INTERVAL_SECS`, without
+    /// touching the authoritative body fields.
+    #[tokio::test]
+    async fn test_hit_on_a_stale_row_touches_last_accessed_at() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "simple/cold/cold-1.0.whl";
+        let key = format!("proxy-cache/{}/{path}/__content__", repo.simple());
+        let meta = format!("proxy-cache/{}/{path}/__cache_meta__.json", repo.simple());
+        upsert(
+            &pool,
+            repo,
+            path,
+            &key,
+            &meta,
+            4096,
+            Some("c"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let age = |pool: PgPool| async move {
+            sqlx::query(
+                "UPDATE proxy_cache_artifacts \
+                 SET last_accessed_at = now() - interval '1 hour' \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(repo)
+            .bind(path)
+            .execute(&pool)
+            .await
+            .unwrap();
+            row_version(&pool, repo, path).await.1.unwrap()
+        };
+
+        let stale = age(pool.clone()).await;
+        record_proxy_download(&pool, repo, path, &key, &meta, None, None, None)
+            .await
+            .unwrap();
+        let touched = row_version(&pool, repo, path).await.1.unwrap();
+        assert!(touched > stale, "the serve bumps a stale last_accessed_at");
+
+        let stale = age(pool.clone()).await;
+        backfill_from_sidecar(&pool, repo, path, &key, &meta, 999, Some("x"), None, None)
+            .await
+            .unwrap();
+        let touched = row_version(&pool, repo, path).await.1.unwrap();
+        assert!(
+            touched > stale,
+            "the hit backfill bumps a stale last_accessed_at"
+        );
+
+        let rows = list_paged(&pool, repo, None, 100).await.unwrap();
+        assert_eq!(rows[0].size_bytes, 4096, "authoritative size preserved");
+        assert_eq!(rows[0].checksum_sha256.as_deref(), Some("c"));
         cleanup_repo(&pool, repo).await;
     }
 
