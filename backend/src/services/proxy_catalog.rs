@@ -23,15 +23,42 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
 
-/// How stale `last_accessed_at` must be before a serve or a hit-path backfill
-/// writes it again.
+/// Default of [`last_accessed_touch_interval_secs`].
 ///
 /// Its readers are the proxy-cache lifecycle policy (windows of days) and the
 /// size-cap eviction order (`proxy_cache_cap`), and neither needs a finer
 /// grain. Writing it on every serve put one row lock and one new row version
 /// per serve on the most popular objects' rows, which serialized concurrent
 /// serves of the same object.
-pub const LAST_ACCESSED_TOUCH_INTERVAL_SECS: f64 = 300.0;
+pub const LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT: u64 = 300;
+
+/// Env var that overrides [`LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT`].
+pub const LAST_ACCESSED_TOUCH_INTERVAL_ENV: &str = "PROXY_CACHE_LAST_ACCESSED_TOUCH_INTERVAL_SECS";
+
+/// How stale, in seconds, `last_accessed_at` must be before a serve or a
+/// hit-path backfill writes it again. `0` writes it on every serve. Read once.
+pub fn last_accessed_touch_interval_secs() -> f64 {
+    static SECS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let raw = std::env::var(LAST_ACCESSED_TOUCH_INTERVAL_ENV).ok();
+        parse_last_accessed_touch_interval(raw.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                value = raw.as_deref().unwrap_or_default(),
+                default = LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT,
+                "{LAST_ACCESSED_TOUCH_INTERVAL_ENV} is not a whole number of seconds; using the default"
+            );
+            LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT
+        })
+    });
+    *SECS as f64
+}
+
+/// `None` only for a value that is set but is not a whole number of seconds.
+fn parse_last_accessed_touch_interval(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim) {
+        None | Some("") => Some(LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT),
+        Some(v) => v.parse().ok(),
+    }
+}
 
 /// One catalog row's browsable fields (visibility seam for #2270 / PF-002).
 #[derive(Debug, Clone)]
@@ -319,7 +346,7 @@ pub(crate) use not_placeholder_sql;
 /// Inserts the row when absent. When a row already exists it **repairs it if it
 /// is still a placeholder** (#3305) and otherwise leaves the authoritative body
 /// fields untouched, bumping `last_accessed_at` (which doubles as the PF-002
-/// lifecycle seam) once it is older than [`LAST_ACCESSED_TOUCH_INTERVAL_SECS`].
+/// lifecycle seam) once it is older than [`last_accessed_touch_interval_secs`].
 /// Fire-and-forget from the serve path — never blocks the response, and safely
 /// skippable (the bounded limiter added in #3289 drops these under saturation;
 /// the next hit retries).
@@ -407,7 +434,7 @@ pub async fn backfill_from_sidecar(
     .bind(checksum_sha256)
     .bind(content_type)
     .bind(quarantine_until)
-    .bind(LAST_ACCESSED_TOUCH_INTERVAL_SECS)
+    .bind(last_accessed_touch_interval_secs())
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -944,7 +971,7 @@ pub async fn find_cached_entry(
 /// overwritten by the tee's authoritative upsert (and are only used when this
 /// call actually inserts the row). A cache HIT (row already present) leaves the
 /// authoritative body fields untouched, bumps `last_accessed_at` only once it is
-/// older than [`LAST_ACCESSED_TOUCH_INTERVAL_SECS`], then records — so exactly
+/// older than [`last_accessed_touch_interval_secs`], then records — so exactly
 /// one `proxy_download_statistics` row is written per serve, with no double
 /// count and the proxy sibling kept fully separate from the hot
 /// `download_statistics` table.
@@ -1026,7 +1053,7 @@ pub async fn record_proxy_download(
             .bind(user_id)
             .bind(ip_address)
             .bind(user_agent)
-            .bind(LAST_ACCESSED_TOUCH_INTERVAL_SECS)
+            .bind(last_accessed_touch_interval_secs())
             .execute(db)
     };
     let mut res = run().await.map_err(|e| AppError::Database(e.to_string()))?;
@@ -1297,6 +1324,21 @@ mod tests {
         );
         assert!(parse_catalog_sync_commit(Some(" TRUE ")));
         assert!(!parse_catalog_sync_commit(Some("off")));
+    }
+
+    /// Unset means the default, `0` is a valid setting (write on every
+    /// serve), and a value that is not whole seconds is refused rather than
+    /// read as `0`, which would quietly restore a write per serve.
+    #[test]
+    fn last_accessed_touch_interval_parse() {
+        let default = Some(LAST_ACCESSED_TOUCH_INTERVAL_SECS_DEFAULT);
+        assert_eq!(parse_last_accessed_touch_interval(None), default);
+        assert_eq!(parse_last_accessed_touch_interval(Some(" ")), default);
+        assert_eq!(parse_last_accessed_touch_interval(Some(" 60 ")), Some(60));
+        assert_eq!(parse_last_accessed_touch_interval(Some("0")), Some(0));
+        for bad in ["-5", "1.5", "5m", "bogus"] {
+            assert_eq!(parse_last_accessed_touch_interval(Some(bad)), None, "{bad}");
+        }
     }
 
     /// #5635: `upsert_fill`'s asynchronous commit is a real commit: another
@@ -2012,7 +2054,7 @@ mod tests {
 
     /// The lifecycle policy and the size-cap eviction order read
     /// `last_accessed_at`, so a serve and a hit backfill must still move it
-    /// once it is older than `LAST_ACCESSED_TOUCH_INTERVAL_SECS`, without
+    /// once it is older than `last_accessed_touch_interval_secs()`, without
     /// touching the authoritative body fields.
     #[tokio::test]
     async fn test_hit_on_a_stale_row_touches_last_accessed_at() {
