@@ -31,6 +31,12 @@
 //! or crash is the pre-existing contract, not a regression. Strict crash
 //! durability would be a separate durable-outbox slice.
 //!
+//! The deferred proxy-download recorder (`proxy_download_statistics`) uses the
+//! same queue but keeps a fallback of its own: it calls
+//! [`try_enqueue_or_return`] and, when the event comes back, spawns or
+//! records inline as before, so #3778's "a saturated recorder records
+//! inline" contract still holds.
+//!
 //! [`record_download`]: crate::services::artifact_service::record_download
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +49,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::services::audit_service::{AuditEntry, AuditService};
+use crate::services::proxy_catalog::{self, PendingProxyDownload};
 
 /// Default bounded queue depth. Overridable via `DOWNLOAD_EVENT_QUEUE_DEPTH`.
 ///
@@ -84,6 +91,10 @@ pub struct DownloadStatsEvent {
 pub enum DownloadEvent {
     Stats(DownloadStatsEvent),
     Audit(Box<AuditEntry>),
+    /// A download a Remote served from or through its proxy cache, written to
+    /// `proxy_download_statistics` ([`proxy_catalog::record_proxy_downloads`]).
+    /// Boxed like `Audit`: it carries the cache keys and is the largest event.
+    ProxyStats(Box<PendingProxyDownload>),
 }
 
 impl DownloadEvent {
@@ -92,6 +103,7 @@ impl DownloadEvent {
         match self {
             DownloadEvent::Stats(_) => "stats",
             DownloadEvent::Audit(_) => "audit",
+            DownloadEvent::ProxyStats(_) => "proxy_stats",
         }
     }
 }
@@ -181,6 +193,34 @@ pub fn try_enqueue(event: DownloadEvent) -> EnqueueOutcome {
         DOWNLOAD_EVENT_DISPATCH.get().and_then(|cell| cell.as_ref()),
         event,
     )
+}
+
+/// [`try_enqueue`] for a producer that records the event itself when the
+/// event cannot be queued. Hands the event back when no dispatcher is
+/// installed or the queue is full or closed, and counts no drop, because the
+/// caller still records it. Never blocks, awaits, or spawns.
+pub fn try_enqueue_or_return(event: DownloadEvent) -> std::result::Result<(), DownloadEvent> {
+    // #5941, as in `try_enqueue`: the caller either queues the record or
+    // writes it inline, and either way it must not be replayed.
+    crate::util::request_context::note_write();
+    try_enqueue_or_return_with(
+        DOWNLOAD_EVENT_DISPATCH.get().and_then(|cell| cell.as_ref()),
+        event,
+    )
+}
+
+fn try_enqueue_or_return_with(
+    tx: Option<&mpsc::Sender<DownloadEvent>>,
+    event: DownloadEvent,
+) -> std::result::Result<(), DownloadEvent> {
+    let Some(tx) = tx else {
+        return Err(event);
+    };
+    tx.try_send(event).map_err(|e| e.into_inner())?;
+    crate::services::metrics_service::set_download_event_queue_depth(
+        (tx.max_capacity() - tx.capacity()) as f64,
+    );
+    Ok(())
 }
 
 /// Pure enqueue body, extracted (like `acquire_permit_from` in
@@ -326,14 +366,22 @@ async fn flush_worker(
 async fn flush_batch(db: &PgPool, batch: &mut Vec<DownloadEvent>) {
     let mut stats: Vec<DownloadStatsEvent> = Vec::new();
     let mut audits: Vec<AuditEntry> = Vec::new();
+    let mut proxies: Vec<PendingProxyDownload> = Vec::new();
     for event in batch.drain(..) {
         match event {
             DownloadEvent::Stats(s) => stats.push(s),
             DownloadEvent::Audit(a) => audits.push(*a),
+            DownloadEvent::ProxyStats(p) => proxies.push(*p),
         }
     }
     if !stats.is_empty() {
         record_flush_lost("stats", flush_stats_with_fallback(db, stats).await);
+    }
+    if !proxies.is_empty() {
+        record_flush_lost(
+            "proxy_stats",
+            flush_proxy_stats_with_fallback(db, proxies).await,
+        );
     }
     if !audits.is_empty() {
         record_flush_lost(
@@ -391,6 +439,45 @@ async fn flush_stats_with_fallback(db: &PgPool, stats: Vec<DownloadStatsEvent>) 
             lost
         }
     }
+}
+
+/// Flush a batch of proxied downloads in one statement, isolating row
+/// failures like [`flush_stats_with_fallback`]. A download the statement did
+/// not write (another transaction inserted its catalog row after the
+/// statement's snapshot) or that a failed batch took down is recorded on its
+/// own. Returns the number of downloads that could not be recorded.
+async fn flush_proxy_stats_with_fallback(db: &PgPool, proxies: Vec<PendingProxyDownload>) -> usize {
+    let retry: Vec<&PendingProxyDownload> =
+        match proxy_catalog::record_proxy_downloads(db, &proxies).await {
+            Ok(missed) => missed.into_iter().map(|i| &proxies[i]).collect(),
+            Err(batch_err) => {
+                warn!(
+                    rows = proxies.len(),
+                    error = %batch_err,
+                    "proxy_download_statistics batch failed; retrying rows individually"
+                );
+                proxies.iter().collect()
+            }
+        };
+    let mut lost = 0usize;
+    for p in retry {
+        if let Err(e) = proxy_catalog::record_proxy_download(
+            db,
+            p.repository_id,
+            &p.path,
+            &p.storage_key,
+            &p.metadata_key,
+            p.user_id,
+            p.ip_address.as_deref(),
+            p.user_agent.as_deref(),
+        )
+        .await
+        {
+            warn!(repo_id = %p.repository_id, path = %p.path, error = %e, "failed to record proxy download (row dropped)");
+            lost += 1;
+        }
+    }
+    lost
 }
 
 /// Rows a stats INSERT wrote, per `(repository key, format)`.
@@ -614,6 +701,109 @@ mod tests {
             .bind(audit_resource)
             .execute(&pool)
             .await;
+    }
+
+    fn proxy_event(repository_id: Uuid, path: &str, ip: &str) -> DownloadEvent {
+        DownloadEvent::ProxyStats(Box::new(PendingProxyDownload {
+            repository_id,
+            path: path.to_string(),
+            storage_key: format!("proxy-cache/{repository_id}/{path}/__content__"),
+            metadata_key: format!("proxy-cache/{repository_id}/{path}/__cache_meta__.json"),
+            user_id: None,
+            ip_address: Some(ip.to_string()),
+            user_agent: Some("dispatch-test/1.0".to_string()),
+            downloaded_at: chrono::Utc::now(),
+        }))
+    }
+
+    /// The proxy recorders write a download inline when it cannot be queued
+    /// (#3778), so `try_enqueue_or_return` must hand the event back whole,
+    /// and must not count it as shed: it was not lost.
+    #[test]
+    fn test_enqueue_or_return_hands_the_event_back_unshed() {
+        let repo = Uuid::new_v4();
+        let path = "a/-/a-1.0.0.tgz";
+        let back = |r: std::result::Result<(), DownloadEvent>| match r {
+            Err(DownloadEvent::ProxyStats(p)) => (p.repository_id, p.path.clone()),
+            Err(_) => panic!("a different event came back"),
+            Ok(()) => panic!("the event was queued"),
+        };
+        let shed_before = shed_total();
+
+        let no_dispatcher = try_enqueue_or_return_with(None, proxy_event(repo, path, "192.0.2.1"));
+        assert_eq!(back(no_dispatcher), (repo, path.to_string()));
+
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(
+            try_enqueue_or_return_with(Some(&tx), proxy_event(repo, path, "192.0.2.2")).is_ok()
+        );
+        let full = try_enqueue_or_return_with(Some(&tx), proxy_event(repo, path, "192.0.2.3"));
+        assert_eq!(back(full), (repo, path.to_string()));
+        assert!(matches!(rx.try_recv(), Ok(DownloadEvent::ProxyStats(_))));
+        assert_eq!(shed_total(), shed_before, "a handed-back event is not shed");
+    }
+
+    /// A burst of proxied downloads of one object, the shape that used to
+    /// queue inside PostgreSQL one transaction per download, must land
+    /// exactly one `proxy_download_statistics` row per download, with one
+    /// catalog row for the object.
+    #[tokio::test]
+    async fn test_dispatch_flushes_proxy_stats_batches() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo, _, _) = tdh::create_repo(&pool, "remote", "npm").await;
+        let path = "hot/-/hot-1.0.0.tgz";
+        let shutdown = CancellationToken::new();
+        let tx = spawn_dispatch(pool.clone(), 1024, 2, shutdown.clone());
+
+        const DOWNLOADS: i64 = 200;
+        for i in 0..DOWNLOADS {
+            let event = proxy_event(repo, path, &format!("198.51.100.{i}"));
+            assert_eq!(try_enqueue_with(Some(&tx), event), EnqueueOutcome::Enqueued);
+        }
+
+        let count = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COUNT(*), COUNT(DISTINCT ip_address) FROM proxy_download_statistics \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(repo)
+            .bind(path)
+            .fetch_one(&pool)
+            .await
+            .expect("count proxy_download_statistics")
+        };
+        let mut seen = (0, 0);
+        for _ in 0..100 {
+            seen = count().await;
+            if seen.0 >= DOWNLOADS {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            seen,
+            (DOWNLOADS, DOWNLOADS),
+            "one row per download, none merged"
+        );
+        let catalog: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(path)
+        .fetch_one(&pool)
+        .await
+        .expect("count catalog rows");
+        assert_eq!(catalog, 1, "one catalog row for the object");
+
+        shutdown.cancel();
+        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo, Uuid::nil()).await;
     }
 
     /// `env_usize` sizing: bad/zero/unset values fall back to the default.

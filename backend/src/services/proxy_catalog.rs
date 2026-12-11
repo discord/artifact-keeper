@@ -1067,6 +1067,149 @@ pub async fn record_proxy_download(
     Ok(res.rows_affected())
 }
 
+/// One proxy serve waiting to be written by [`record_proxy_downloads`].
+#[derive(Debug, Clone)]
+pub struct PendingProxyDownload {
+    pub repository_id: Uuid,
+    pub path: String,
+    pub storage_key: String,
+    pub metadata_key: String,
+    pub user_id: Option<Uuid>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    /// When the serve happened. A queued serve is written later, and
+    /// [`attribute_fill_downloads`] matches serves to a fill by this time.
+    pub downloaded_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// [`record_proxy_download`] for many serves in one statement.
+///
+/// Each serve still gets its own `proxy_download_statistics` row, linked to
+/// its catalog row exactly as the single-row recorder links it. What one
+/// statement saves is per-serve overhead: one transaction, one WAL flush
+/// and one set of foreign-key share locks for the batch instead of for each
+/// serve. When many transactions share-lock the same catalog, repository
+/// and user rows at once, every added locker creates a new MultiXact.
+///
+/// Returns the indexes of `downloads` that were not written. That happens
+/// only when another transaction inserted the serve's catalog row after this
+/// statement's snapshot, so the caller can record those again. Runtime-checked
+/// so the offline `.sqlx` cache carries no entry for it.
+pub async fn record_proxy_downloads(
+    db: &PgPool,
+    downloads: &[PendingProxyDownload],
+) -> Result<Vec<usize>> {
+    if downloads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let column = |f: fn(&PendingProxyDownload) -> String| -> Vec<String> {
+        downloads.iter().map(f).collect()
+    };
+    let optional = |f: fn(&PendingProxyDownload) -> Option<String>| -> Vec<Option<String>> {
+        downloads.iter().map(f).collect()
+    };
+    // `stale` takes its row locks in id order and skips a row another
+    // flusher holds, so two batches that share rows never wait on or
+    // deadlock with each other; a skipped touch is redone on a later serve.
+    // `inserted` takes its keys in one fixed order for the same reason.
+    let recorded: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"
+        WITH batch AS (
+            SELECT *
+              FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[],
+                          $5::uuid[], $6::text[], $7::text[], $8::timestamptz[])
+                AS b(repository_id, path, storage_key, metadata_key,
+                     user_id, ip_address, user_agent, downloaded_at)
+        ),
+        keys AS (
+            SELECT DISTINCT ON (repository_id, path)
+                   repository_id, path, storage_key, metadata_key
+              FROM batch
+             ORDER BY repository_id, path
+        ),
+        existing AS (
+            SELECT p.id, p.repository_id, p.path, p.checksum_sha256
+              FROM proxy_cache_artifacts p
+              JOIN keys k ON k.repository_id = p.repository_id AND k.path = p.path
+        ),
+        inserted AS (
+            INSERT INTO proxy_cache_artifacts
+                (repository_id, path, storage_key, metadata_key, size_bytes,
+                 cached_at, last_accessed_at)
+            SELECT k.repository_id, k.path, k.storage_key, k.metadata_key, 0,
+                   now(), now()
+              FROM keys k
+             WHERE NOT EXISTS (SELECT 1 FROM existing e
+                                WHERE e.repository_id = k.repository_id
+                                  AND e.path = k.path)
+             ORDER BY k.repository_id, k.path
+            ON CONFLICT (repository_id, path) DO NOTHING
+            RETURNING id, repository_id, path, checksum_sha256
+        ),
+        catalog AS (
+            SELECT id, repository_id, path, checksum_sha256 FROM existing
+            UNION ALL
+            SELECT id, repository_id, path, checksum_sha256 FROM inserted
+        ),
+        stale AS (
+            SELECT p.id
+              FROM proxy_cache_artifacts p
+              JOIN existing e ON e.id = p.id
+             WHERE p.last_accessed_at IS NULL
+                OR p.last_accessed_at < now() - make_interval(secs => $9)
+             ORDER BY p.id
+               FOR NO KEY UPDATE OF p SKIP LOCKED
+        ),
+        touched AS (
+            UPDATE proxy_cache_artifacts p
+               SET last_accessed_at = now()
+              FROM stale s
+             WHERE p.id = s.id
+        )
+        INSERT INTO proxy_download_statistics
+            (proxy_cache_id, repository_id, path, user_id, ip_address, user_agent,
+             checksum_sha256, downloaded_at)
+        SELECT c.id, b.repository_id, b.path, b.user_id, b.ip_address, b.user_agent,
+               c.checksum_sha256, b.downloaded_at
+          FROM batch b
+          JOIN catalog c ON c.repository_id = b.repository_id AND c.path = b.path
+        RETURNING repository_id, path
+        "#,
+    )
+    .bind(
+        downloads
+            .iter()
+            .map(|d| d.repository_id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(column(|d| d.path.clone()))
+    .bind(column(|d| d.storage_key.clone()))
+    .bind(column(|d| d.metadata_key.clone()))
+    .bind(downloads.iter().map(|d| d.user_id).collect::<Vec<_>>())
+    .bind(optional(|d| d.ip_address.clone()))
+    .bind(optional(|d| d.user_agent.clone()))
+    .bind(
+        downloads
+            .iter()
+            .map(|d| d.downloaded_at)
+            .collect::<Vec<_>>(),
+    )
+    .bind(last_accessed_touch_interval_secs())
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let recorded: std::collections::HashSet<(Uuid, &str)> = recorded
+        .iter()
+        .map(|(repo, path)| (*repo, path.as_str()))
+        .collect();
+    Ok(downloads
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !recorded.contains(&(d.repository_id, d.path.as_str())))
+        .map(|(i, _)| i)
+        .collect())
+}
+
 /// Attribute the serves a cache fill fed to the digest it committed (#4542).
 ///
 /// A cold miss records its download against the catalog placeholder, which
@@ -2113,6 +2256,115 @@ mod tests {
         let rows = list_paged(&pool, repo, None, 100).await.unwrap();
         assert_eq!(rows[0].size_bytes, 4096, "authoritative size preserved");
         assert_eq!(rows[0].checksum_sha256.as_deref(), Some("c"));
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// A batch must write what one `record_proxy_download` per serve writes:
+    /// one statistics row per serve (several serves of one object included),
+    /// linked to the cached object's digest, a placeholder for an object with
+    /// no row yet, and the serve's own time, which a fill's digest
+    /// attribution (#4542) matches on. A fresh row must not be rewritten.
+    #[tokio::test]
+    async fn test_record_proxy_downloads_matches_one_record_per_serve() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let cached = "simple/cached/cached-1.0.whl";
+        let filling = "simple/filling/filling-1.0.whl";
+        let key = |p: &str| format!("proxy-cache/{}/{p}/__content__", repo.simple());
+        let meta = |p: &str| format!("proxy-cache/{}/{p}/__cache_meta__.json", repo.simple());
+        upsert(
+            &pool,
+            repo,
+            cached,
+            &key(cached),
+            &meta(cached),
+            4096,
+            Some("c"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = row_version(&pool, repo, cached).await;
+        // Whole microseconds, the precision of `timestamptz`, so the stored
+        // value compares equal.
+        let served_at = chrono::DateTime::from_timestamp_micros(
+            (chrono::Utc::now() - chrono::Duration::minutes(10)).timestamp_micros(),
+        )
+        .unwrap();
+        let serve = |p: &str, ip: &str| PendingProxyDownload {
+            repository_id: repo,
+            path: p.to_string(),
+            storage_key: key(p),
+            metadata_key: meta(p),
+            user_id: None,
+            ip_address: Some(ip.to_string()),
+            user_agent: None,
+            downloaded_at: served_at,
+        };
+        let batch = [
+            serve(cached, "192.0.2.1"),
+            serve(filling, "192.0.2.2"),
+            serve(cached, "192.0.2.3"),
+            serve(filling, "192.0.2.4"),
+            serve(cached, "192.0.2.5"),
+        ];
+
+        let missed = record_proxy_downloads(&pool, &batch).await.unwrap();
+        assert!(missed.is_empty(), "every serve written: {missed:?}");
+
+        let per_path: Vec<(String, i64, Option<String>, bool)> = sqlx::query_as(
+            "SELECT path, COUNT(*), MAX(checksum_sha256), \
+                    bool_and(downloaded_at = $2) \
+               FROM proxy_download_statistics WHERE repository_id = $1 \
+              GROUP BY path ORDER BY path",
+        )
+        .bind(repo)
+        .bind(served_at)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            per_path,
+            vec![
+                (cached.to_string(), 3, Some("c".to_string()), true),
+                (filling.to_string(), 2, None, true),
+            ],
+            "one row per serve, the cached digest, the serve's own time"
+        );
+        let rows = list_paged(&pool, repo, None, 100).await.unwrap();
+        let placeholder = rows
+            .iter()
+            .find(|r| r.path == filling)
+            .expect("placeholder row");
+        assert!(is_placeholder_catalog_row(
+            placeholder.size_bytes,
+            placeholder.checksum_sha256.as_deref()
+        ));
+        assert_eq!(
+            row_version(&pool, repo, cached).await,
+            before,
+            "a batch writes no new version of a fresh row"
+        );
+
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET last_accessed_at = now() - interval '1 hour' \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(cached)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stale = row_version(&pool, repo, cached).await.1.unwrap();
+        record_proxy_downloads(&pool, &[serve(cached, "192.0.2.6")])
+            .await
+            .unwrap();
+        let touched = row_version(&pool, repo, cached).await.1.unwrap();
+        assert!(touched > stale, "a batch bumps a stale last_accessed_at");
         cleanup_repo(&pool, repo).await;
     }
 

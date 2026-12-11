@@ -9711,6 +9711,33 @@ pub(crate) async fn record_proxy_download_via(
     }
 }
 
+/// Queue a proxied download on the download-event dispatcher, which writes
+/// every download it has queued in one statement.
+///
+/// `false` when the download was not queued, because no dispatcher runs
+/// (tests, embedders) or its queue is full. The caller then records the
+/// download inline.
+fn queue_proxy_download(
+    repo_id: Uuid,
+    path: &str,
+    storage_key: &str,
+    metadata_key: &str,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) -> bool {
+    use crate::services::download_event_dispatch::{try_enqueue_or_return, DownloadEvent};
+    let download = crate::services::proxy_catalog::PendingProxyDownload {
+        repository_id: repo_id,
+        path: path.to_string(),
+        storage_key: storage_key.to_string(),
+        metadata_key: metadata_key.to_string(),
+        user_id: ctx.user_id,
+        ip_address: ctx.client_ip.map(|i| i.to_string()),
+        user_agent: ctx.user_agent.clone(),
+        downloaded_at: chrono::Utc::now(),
+    };
+    try_enqueue_or_return(DownloadEvent::ProxyStats(Box::new(download))).is_ok()
+}
+
 /// Max concurrent proxy-download recordings, applied once to the
 /// fire-and-forget tasks ([`record_proxy_download_deferred`]) and once to the
 /// inline recordings ([`proxy_record_permit`]). Small relative to
@@ -9723,11 +9750,12 @@ static PROXY_DOWNLOAD_RECORD_LIMITER: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS)));
 
 /// Fire-and-forget sibling of [`record_proxy_download`] (#3778): the
-/// catalog-upsert + statistics insert rides a spawned task, so PostgreSQL
-/// latency is no longer part of the critical path of a warm proxy-cache hit
-/// (the serve itself reads only the cache + storage).
+/// catalog-upsert + statistics insert is queued on the download-event
+/// dispatcher ([`queue_proxy_download`]), or else rides a spawned task, so
+/// PostgreSQL latency is no longer part of the critical path of a warm
+/// proxy-cache hit (the serve itself reads only the cache + storage).
 ///
-/// Bounded by a process-wide limiter. When it is saturated the caller records
+/// The spawns are bounded by a process-wide limiter. When it is saturated the caller records
 /// INLINE instead of dropping the event — download statistics stay exact
 /// under load, degrading to the pre-#3778 synchronous posture only while the
 /// pool is already the bottleneck. Same HEAD guard and best-effort error
@@ -9763,6 +9791,23 @@ pub(crate) async fn record_proxy_download_via_deferred(
     let Some((storage_key, metadata_key)) = proxy_record_keys(proxy, repo_key, path) else {
         return;
     };
+    if queue_proxy_download(repo_id, path, &storage_key, &metadata_key, ctx) {
+        return;
+    }
+    spawn_or_record_proxy_download_inline(db, repo_id, path, storage_key, metadata_key, ctx).await;
+}
+
+/// The deferred recorder when the download-event dispatcher cannot take the
+/// download (none runs, or its queue is full): a spawned task under
+/// [`PROXY_DOWNLOAD_RECORD_LIMITER`], else inline.
+async fn spawn_or_record_proxy_download_inline(
+    db: &PgPool,
+    repo_id: Uuid,
+    path: &str,
+    storage_key: String,
+    metadata_key: String,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) {
     let db = db.clone();
     let path_owned = path.to_string();
     let user_id = ctx.user_id;
@@ -21836,7 +21881,10 @@ mod tests {
     /// #3778: with the record limiter saturated (a download burst already
     /// claiming every permit), the deferred recorder must fall back to
     /// recording INLINE rather than dropping the event — download statistics
-    /// stay exact under load. DB-backed.
+    /// stay exact under load. DB-backed. A DB-backed test runs the
+    /// download-event dispatcher, which would take the download first, so
+    /// this calls the fallback the deferred recorder uses when the
+    /// dispatcher's queue is full.
     #[tokio::test]
     async fn record_proxy_download_deferred_saturated_limiter_records_inline_3778() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -21847,13 +21895,10 @@ mod tests {
         let (proxy, _backend) = tdh::build_scoped_presign_proxy(pool.clone(), scope.clone());
 
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "remote", "npm").await;
-        let storage_path = std::env::temp_dir()
-            .join(format!("rpd-{}", Uuid::new_v4()))
-            .to_string_lossy()
-            .into_owned();
-        let state = tdh::build_state_with_proxy(pool.clone(), &storage_path, proxy.clone());
         let path = "is-odd/-/is-odd-3.0.1.tgz";
         let ctx = get_ctx();
+        let (storage_key, metadata_key) =
+            proxy_record_keys(&proxy, &repo_key, path).expect("cacheable path");
 
         // Claim every permit: the next deferred record cannot spawn.
         let _permits = Arc::clone(&PROXY_DOWNLOAD_RECORD_LIMITER)
@@ -21862,7 +21907,15 @@ mod tests {
             .expect("semaphore is not closed");
         assert_eq!(PROXY_DOWNLOAD_RECORD_LIMITER.available_permits(), 0);
 
-        record_proxy_download_deferred(&state, repo_id, &repo_key, path, &ctx).await;
+        spawn_or_record_proxy_download_inline(
+            &pool,
+            repo_id,
+            path,
+            storage_key,
+            metadata_key,
+            &ctx,
+        )
+        .await;
 
         // Inline fallback: the row exists IMMEDIATELY when the call returns —
         // there is no spawned task to race.
@@ -21884,6 +21937,44 @@ mod tests {
             .execute(&pool)
             .await;
         tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+    }
+
+    /// With the download-event dispatcher running, the deferred recorder must
+    /// queue the download for the batched write, once, rather than spawn or
+    /// write it inline. The DB-backed recorder tests read the rows the real
+    /// dispatcher writes, so only this one pins that it was queued.
+    /// Installing the process-wide dispatcher relies on nextest running each
+    /// test in its own process.
+    #[tokio::test]
+    async fn record_proxy_download_deferred_queues_on_the_dispatcher() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::download_event_dispatch::{
+            install_download_event_dispatch, DownloadEvent,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        assert!(install_download_event_dispatch(Some(tx)));
+        let pool = tdh::lazy_pool();
+        let (proxy, _backend) = tdh::build_scoped_presign_proxy(pool.clone(), scoped_test_scope());
+        let state = tdh::build_state_with_proxy(pool, "/tmp/unused", proxy);
+        let ctx = get_ctx();
+        let repo_id = Uuid::new_v4();
+
+        let before = PROXY_DOWNLOAD_RECORD_LIMITER.available_permits();
+        record_proxy_download_deferred(&state, repo_id, "any-repo", "b/-/b-1.0.0.tgz", &ctx).await;
+
+        let mut queued = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                DownloadEvent::ProxyStats(p) => queued.push((p.repository_id, p.path.clone())),
+                _ => panic!("a proxy download must queue a ProxyStats event"),
+            }
+        }
+        assert_eq!(queued, vec![(repo_id, "b/-/b-1.0.0.tgz".to_string())]);
+        assert_eq!(
+            PROXY_DOWNLOAD_RECORD_LIMITER.available_permits(),
+            before,
+            "a queued download claims no spawn permit"
+        );
     }
 
     /// #3778: the HEAD guard must short-circuit BEFORE a permit is claimed or
